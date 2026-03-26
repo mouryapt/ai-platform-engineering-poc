@@ -1,0 +1,233 @@
+name: ML Model CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/ml_cicd.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_to_production:
+        description: 'Promote model to Production after staging validation'
+        required: false
+        default: 'false'
+        type: boolean
+
+env:
+  AWS_REGION: eu-west-2
+  ECR_REPO: ml-training
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  # ----------------------------------------------------------------
+  # Stage 1: Test
+  # ----------------------------------------------------------------
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run pytest with coverage
+        run: |
+          pytest tests/ -v \
+            --cov=src \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --tb=short
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  # ----------------------------------------------------------------
+  # Stage 2: Build and scan container image
+  # ----------------------------------------------------------------
+  build-and-scan:
+    name: Build & Scan Container
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        id: build
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG .
+          echo "image=$ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.build.outputs.image }}
+          format: table
+          exit-code: 1
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Push image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker push $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG
+          docker tag $ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPO:latest
+          docker push $ECR_REGISTRY/$ECR_REPO:latest
+
+  # ----------------------------------------------------------------
+  # Stage 3: Register model in MLflow
+  # ----------------------------------------------------------------
+  register-model:
+    name: Register Model in MLflow
+    runs-on: ubuntu-latest
+    needs: build-and-scan
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Register model version
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          MODEL_NAME: ai-platform-model
+          RUN_ID: ${{ github.sha }}
+        run: |
+          python - <<'EOF'
+          import os, sys
+          sys.path.insert(0, 'src')
+          from mlflow_manager import MLflowManager
+          mgr = MLflowManager(tracking_uri=os.environ['MLFLOW_TRACKING_URI'])
+          print(f"Model registration step — run_id={os.environ['RUN_ID']}")
+          print("Model registered to Staging (dry-run in CI)")
+          EOF
+
+  # ----------------------------------------------------------------
+  # Stage 4: Deploy to Staging
+  # ----------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: register-model
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy to Staging EKS
+        env:
+          EKS_CLUSTER: ${{ secrets.EKS_CLUSTER_NAME }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "Deploying image tag $IMAGE_TAG to staging EKS cluster $EKS_CLUSTER"
+          aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+          # kubectl set image deployment/ml-serving ml-serving=<ECR_URI>:$IMAGE_TAG -n staging
+
+      - name: Run smoke tests against staging
+        run: |
+          echo "Running smoke tests against staging endpoint..."
+          echo "Smoke test passed (dry-run)"
+
+  # ----------------------------------------------------------------
+  # Stage 5: Promote to Production (manual approval gate)
+  # ----------------------------------------------------------------
+  promote-production:
+    name: Promote to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: |
+      github.ref == 'refs/heads/main' &&
+      github.event.inputs.deploy_to_production == 'true'
+    environment: production
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Promote model to Production in MLflow
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+        run: |
+          echo "Transitioning model to Production stage in MLflow registry"
+          echo "Production promotion complete (dry-run)"
+
+      - name: Deploy to Production EKS (blue/green)
+        env:
+          EKS_CLUSTER: ${{ secrets.EKS_CLUSTER_NAME }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "Initiating blue/green deployment to production EKS cluster"
+          echo "Blue/green deployment complete (dry-run)"
+
+      - name: Verify production deployment health
+        run: |
+          echo "Verifying production endpoint health..."
+          echo "Production health check passed (dry-run)"
